@@ -2,7 +2,23 @@
 
 **What every NBA player produces, what they're paid, and who keeps the difference.**
 
-**Live: [fair-shot.vercel.app](https://fair-shot.vercel.app)**
+[![Live site](https://img.shields.io/badge/live-fair--shot.vercel.app-f97316?logo=vercel&logoColor=white)](https://fair-shot.vercel.app)
+[![CI](https://github.com/VRAJ8/fair-shot/actions/workflows/ci.yml/badge.svg)](https://github.com/VRAJ8/fair-shot/actions/workflows/ci.yml)
+![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![DuckDB](https://img.shields.io/badge/DuckDB-warehouse-FFF000?logo=duckdb&logoColor=black)
+![React + TypeScript](https://img.shields.io/badge/React-TypeScript-3178C6?logo=typescript&logoColor=white)
+![D3 · GSAP · Three.js](https://img.shields.io/badge/D3_·_GSAP_·_Three.js-viz-F9A03C?logo=d3dotjs&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
+[![Fair Shot: the scroll-driven story opens on a procedurally generated court and ball](docs/screenshots/hero.webp)](https://fair-shot.vercel.app)
+
+| The fair line: every player's salary vs. the value they produced | Player pages: salary vs. fair value on an LED scoreboard |
+| --- | --- |
+| ![Scatter of salary against fair value with a diagonal fair-pay line](docs/screenshots/fair-line.webp) | ![Nikola Jokić's page: $55.2M salary vs. $125.6M fair value](docs/screenshots/player-page.webp) |
+
+**Highlights:** 2 independent sources reconciled across 16 seasons · 99.99% entity-resolution match rate ·
+14 data-quality checks gate every export · projection model beats two baselines out of time (MAE 1.34 vs. 1.44 / 1.60 WAR) ·
+sandboxed text-to-SQL agent · 647 player pages
 
 Fair Shot is an end-to-end analytics project that looks at NBA pay from the **players' side**, the way a
 players' association would. It collects 16 seasons of data from two independent sources, reconciles them in a
@@ -133,6 +149,16 @@ GEMINI_API_KEY=... .venv/bin/python -m agent.server   # http://127.0.0.1:8787, p
 
 `npm --prefix web run build` produces a static site in `web/dist`. The site runs fully without the agent.
 
+### Tests
+
+```bash
+.venv/bin/pip install -r requirements.txt pytest && .venv/bin/python -m pytest
+```
+
+CI runs on every push: it lints, type-checks and builds the site, re-runs the data-quality checks against the
+database the site ships with, and tests that the agent's SQL tool can only read (single SELECT/WITH statements,
+no writes, no file access, capped rows).
+
 ## Deploy (Vercel)
 `vercel.json` deploys the site and the agent together. The site is a static Vite build on the CDN; the agent is a
 Python function at `/api/*` (`api/index.py`) that queries the slim read-only database `agent/fairshot.duckdb`,
@@ -168,6 +194,7 @@ pipeline/
   run.py            the whole pipeline
 agent/server.py     FastAPI agent: Gemini (default) or Claude, sandboxed SQL tool
 web/                React + D3 + GSAP + Three.js site
+tests/              data-quality checks on the shipped database, agent sandbox tests
 ```
 
 ## Limits & next steps
@@ -182,3 +209,6 @@ web/                React + D3 + GSAP + Three.js site
 Data from [Basketball-Reference.com](https://www.basketball-reference.com) (Sports Reference LLC) and ESPN's
 public API, collected at a low request rate and cached. This is an independent portfolio project, not affiliated
 with the NBA, the NBPA or any team.
+
+## License
+Code is released under the [MIT License](LICENSE). The data belongs to its sources above.

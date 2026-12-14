@@ -7,7 +7,7 @@ import us from 'us-atlas/states-10m.json'
 import { ChapterHead } from '../components/ui'
 import { label, useData, type Team } from '../lib/data'
 import { int, num } from '../lib/format'
-import { gsap, reducedMotion, ScrollTrigger } from '../lib/motion'
+import { reducedMotion, ScrollTrigger } from '../lib/motion'
 import { TipRows, useTooltip } from '../lib/tooltip'
 import { useSize } from './useSize'
 
