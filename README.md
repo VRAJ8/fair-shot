@@ -18,13 +18,14 @@
 
 **Highlights:** 2 independent sources reconciled across 16 seasons · 99.99% entity-resolution match rate ·
 14 data-quality checks gate every export · projection model beats two baselines out of time (MAE 1.34 vs. 1.44 / 1.60 WAR) ·
-sandboxed text-to-SQL agent · 647 player pages
+RAG + sandboxed text-to-SQL agent · 647 player pages
 
 Fair Shot is an end-to-end analytics project that looks at NBA pay from the **players' side**, the way a
 players' association would. It collects 16 seasons of data from two independent sources, reconciles them in a
 tested SQL warehouse, prices every player's production with a wins-based market model, projects the next three
 seasons, and tells the story as a scroll-driven, interactive site. An AI analyst (Gemini on the free tier, or Claude) answers questions by
-writing SQL against the same warehouse, and drafts negotiation briefs for any player.
+retrieving the project's methodology notes and writing SQL against the same warehouse, cites what it used, and drafts
+negotiation briefs for any player.
 
 > Seasons are named by the year they end in the code (2026 = 2025–26). The latest complete season is 2025–26;
 > 2026–27 is in progress.
@@ -55,7 +56,7 @@ Sources ──► raw cache ──► DuckDB raw ──► staging SQL ──►
    │                               65-game DiD · survival · payroll tiers │
    │                                                                      ▼
    │                         data-quality tests (14 checks) ──► JSON export ──► React site
-   └──────────────────────────────────────────────────────────────────────► LLM agent (SQL tool)
+   └──────────────────────────────────────────────────────────────────────► LLM agent (RAG + SQL tool)
 ```
 
 ### 1. Data engineering (`pipeline/`)
@@ -116,6 +117,13 @@ that runs down as you scroll.
 - **Two interchangeable providers.** The live site runs **Google Gemini** (`gemini-3.6-flash`, falling back to 3.8 Flash and 3.5 Flash-Lite; free tier) through a
   manual function-calling loop with the `google-genai` SDK. **Anthropic Claude** (`claude-opus-5-5`, via the Anthropic
   SDK's tool runner) is a drop-in alternative: `AI_PROVIDER=claude`. Both use the same tool and sandbox.
+- **Retrieval-augmented (RAG).** Before the model sees a question, the best-matching passages of the project's
+  methodology notes (`agent/knowledge.md`: the fair-value formula, how the projections were validated, data sources,
+  caveats, the published findings) are retrieved with BM25 (`agent/retrieval.py`) and put in the prompt with labels.
+  The model cites them ([N1], [N2]) and can look up more with a `search_notes` tool; the chat lists the notes each
+  answer cites. On 26 questions written in visitors' own words before any tuning, the right passage ranks first
+  77% of the time and is in the top three 96% of the time (`tests/retrieval_eval.py`). With about 30 passages,
+  lexical search needs no embedding model or vector database.
 - **Ask the Ledger**: the model answers plain-English questions by writing SQL through a `run_sql` tool.
   The tool is sandboxed: a read-only DuckDB connection,
   external file access disabled, configuration locked, a single SELECT/WITH statement per call, and capped rows.
@@ -156,8 +164,10 @@ GEMINI_API_KEY=... .venv/bin/python -m agent.server   # http://127.0.0.1:8787, p
 ```
 
 CI runs on every push: it lints, type-checks and builds the site, re-runs the data-quality checks against the
-database the site ships with, and tests that the agent's SQL tool can only read (single SELECT/WITH statements,
-no writes, no file access, capped rows).
+database the site ships with, tests that the agent's SQL tool can only read (single SELECT/WITH statements,
+no writes, no file access, capped rows), scores retrieval on the evaluation questions, and runs `/api/ask` end to end
+for both providers with the model faked: notes reach the prompt, both tools run, and only cited notes come back.
+Run the retrieval evaluation on its own with `python -m tests.retrieval_eval`.
 
 ## Deploy (Vercel)
 `vercel.json` deploys the site and the agent together. The site is a static Vite build on the CDN; the agent is a
@@ -192,9 +202,10 @@ pipeline/
   validate.py       data-quality checks + reconciliation report
   export.py         JSON for the site
   run.py            the whole pipeline
-agent/server.py     FastAPI agent: Gemini (default) or Claude, sandboxed SQL tool
+agent/server.py     FastAPI agent: Gemini (default) or Claude, retrieval + sandboxed SQL tool
+agent/retrieval.py  BM25 search over agent/knowledge.md, the methodology notes the agent cites
 web/                React + D3 + GSAP + Three.js site
-tests/              data-quality checks on the shipped database, agent sandbox tests
+tests/              data-quality checks, agent sandbox, retrieval evaluation, end-to-end agent tests
 ```
 
 ## Limits & next steps

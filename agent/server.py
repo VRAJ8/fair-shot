@@ -10,10 +10,15 @@ Gemini is used unless only an Anthropic key is configured.
 
 Endpoints
   GET  /api/health          -> is the agent configured?
-  POST /api/ask             -> {question, history?} -> answer + the SQL it ran
+  POST /api/ask             -> {question, history?} -> answer + the SQL it ran + the notes it cited
   POST /api/brief           -> {player_id} -> streamed markdown (text/event-stream)
 
-The agent answers questions by writing SQL against a slim copy of the
+Every question is retrieval-augmented: the best-matching passages of the
+project's methodology notes (agent/knowledge.md, searched with BM25 in
+agent/retrieval.py) go into the prompt, labeled so the answer can cite them,
+and a search_notes tool lets the model look up more.
+
+The agent answers questions about the data by writing SQL against a slim copy of the
 warehouse (agent/fairshot.duckdb, built by `python -m pipeline.serve_db`)
 through a read-only, sandboxed tool: the connection is opened read-only with
 external file access disabled and the configuration locked, only a single
@@ -50,6 +55,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from agent.retrieval import retriever
+
 ROOT = Path(__file__).resolve().parent.parent
 SLIM_DB = ROOT / "agent" / "fairshot.duckdb"
 DB_PATH = Path(os.environ.get("FAIRSHOT_DB") or (SLIM_DB if SLIM_DB.exists() else ROOT / "data" / "warehouse.duckdb"))
@@ -59,6 +66,8 @@ MODEL = "claude-opus-5-5"
 # the request on a fallback model chosen for the refusal category.
 FALLBACK = {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
 MAX_ROWS = 200
+NOTES_K = 3            # passages retrieved per question or search
+NOTES_MIN_SCORE = 1.0  # BM25 score below which a passage is not worth the tokens
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.6-flash")  # stable, on the Gemini free tier
 # Free-tier capacity varies: when a model is overloaded (503) or rate limited
 # (429), fall back to the next stable free-tier model.
@@ -157,10 +166,16 @@ TABLE_NOTES = {
 }
 
 SYSTEM_TEMPLATE = """You are the analyst behind Fair Shot, a data project about NBA player pay viewed from the players' side \
-(the perspective of a players' union). You answer questions using the warehouse through the run_sql tool.
+(the perspective of a players' union). You answer questions from two sources: the project's methodology notes and \
+the warehouse, which you query through the run_sql tool.
 
 How to work:
-- Query before you claim. Every number in your answer must come from a query result in this conversation.
+- Each question arrives with passages retrieved from the methodology notes, labeled [N1], [N2] and so on. Use them for \
+definitions, methods, data sources, caveats and the published findings, and cite the label right after the sentence \
+that relies on it, like this [N1]. Ignore passages that do not fit the question. To look up anything else about how \
+the project works, call search_notes.
+- Every number in your answer must come from a query result or a cited note. Query before you claim anything about \
+specific players, teams or seasons.
 - Seasons are named by the year they end: season 2026 = 2025-26. The latest complete season is 2026; 2027 is in progress.
   Every table with a season also has season_label (e.g. '2025-26'): always select it and use it when you write seasons.
 - Player names are stored with accents (e.g. 'Nikola Jokić'). Match names with ILIKE or strip_accents(), e.g. strip_accents(player_name) ILIKE '%jokic%'.
@@ -305,20 +320,66 @@ def logged_sql(query: str, queries: list[dict]) -> dict:
     return result
 
 
-SQL_TOOL = gtypes.Tool(function_declarations=[gtypes.FunctionDeclaration(
-    name="run_sql",
-    description="Run one read-only DuckDB SELECT query against the Fair Shot warehouse and return the rows as JSON.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {"query": {"type": "string", "description":
-                                 "A single SELECT or WITH statement. Schema-qualify tables, e.g. model.fair_value."}},
-        "required": ["query"],
-    },
-)])
+def format_notes(query: str, notes: list[dict]) -> str:
+    """Retrieve the passages that match a query and format them for the model.
+
+    Each passage gets a label ([N1], [N2], ...) the first time it is retrieved in a
+    conversation turn, and keeps it if a later search finds it again."""
+    lines = []
+    for passage, score in retriever().search(query, k=NOTES_K, min_score=NOTES_MIN_SCORE):
+        note = next((n for n in notes if n["id"] == passage.id), None)
+        if note is None:
+            note = {"label": f"N{len(notes) + 1}", "id": passage.id, "title": passage.title, "score": score}
+            notes.append(note)
+        lines.append(f"[{note['label']}] {passage.title}: {passage.text}")
+    return "\n".join(lines)
+
+
+def with_notes(question: str, notes: list[dict]) -> str:
+    """The user turn the model sees: retrieved notes first, then the question."""
+    found = format_notes(question, notes)
+    return f"Notes retrieved for this question:\n{found}\n\nQuestion: {question}" if found else question
+
+
+def search_notes_result(query: str, notes: list[dict]) -> dict:
+    return {"passages": format_notes(query, notes) or "No matching notes."}
+
+
+def cited(answer: str, notes: list[dict]) -> list[dict]:
+    """The notes the answer actually cites, in label order, for the "sources" line under it."""
+    used = set(re.findall(r"\[(N\d+)\]", answer))
+    return [{"label": n["label"], "title": n["title"]} for n in notes if n["label"] in used]
+
+
+QUERY_PARAM = {"type": "object", "required": ["query"]}
+SQL_TOOL = gtypes.Tool(function_declarations=[
+    gtypes.FunctionDeclaration(
+        name="run_sql",
+        description="Run one read-only DuckDB SELECT query against the Fair Shot warehouse and return the rows as JSON.",
+        parameters_json_schema={**QUERY_PARAM, "properties": {"query": {"type": "string", "description":
+                                "A single SELECT or WITH statement. Schema-qualify tables, e.g. model.fair_value."}}},
+    ),
+    gtypes.FunctionDeclaration(
+        name="search_notes",
+        description="Search the Fair Shot methodology notes (definitions, model methods, validation, data sources, "
+                    "caveats and published findings). Returns the best-matching passages with labels to cite.",
+        parameters_json_schema={**QUERY_PARAM, "properties": {"query": {"type": "string", "description":
+                                "What to look up, in plain words, e.g. 'how the projections were validated'."}}},
+    ),
+])
+
+
+def run_tool(name: str, args: dict, queries: list[dict], notes: list[dict]) -> dict:
+    query = str((args or {}).get("query", ""))
+    if name == "run_sql":
+        return logged_sql(query, queries)
+    if name == "search_notes":
+        return search_notes_result(query, notes)
+    return {"error": f"Unknown tool {name}"}
 MAX_TOOL_ROUNDS = 6
 
 
-def ask_gemini(history: list[dict], question: str, queries: list[dict]) -> str:
+def ask_gemini(history: list[dict], prompt: str, queries: list[dict], notes: list[dict]) -> str:
     """Manual tool loop: the model asks for SQL, we run it in the sandbox, repeat.
     If a model is overloaded, start the question over on the next free-tier model."""
     if not gemini_key():
@@ -334,7 +395,7 @@ def ask_gemini(history: list[dict], question: str, queries: list[dict]) -> str:
         queries.clear()
         contents = [gtypes.Content(role="user" if h["role"] == "user" else "model",
                                    parts=[gtypes.Part.from_text(text=h["content"])]) for h in history]
-        contents.append(gtypes.Content(role="user", parts=[gtypes.Part.from_text(text=question)]))
+        contents.append(gtypes.Content(role="user", parts=[gtypes.Part.from_text(text=prompt)]))
         try:
             for _ in range(MAX_TOOL_ROUNDS):
                 if time.time() > deadline:
@@ -347,9 +408,7 @@ def ask_gemini(history: list[dict], question: str, queries: list[dict]) -> str:
                 # Keep the model's turn verbatim (it carries the call and any thought signatures).
                 contents.append(response.candidates[0].content)
                 results = [gtypes.Part.from_function_response(
-                    name=call.name,
-                    response=logged_sql(str((call.args or {}).get("query", "")), queries) if call.name == "run_sql"
-                    else {"error": f"Unknown tool {call.name}"}) for call in calls]
+                    name=call.name, response=run_tool(call.name, call.args, queries, notes)) for call in calls]
                 # The Gemini API accepts only "user" and "model" roles; tool results go in a user turn.
                 contents.append(gtypes.Content(role="user", parts=results))
             return "I ran out of query steps before finishing. Try a narrower question."
@@ -372,6 +431,9 @@ def ask(body: AskBody, request: Request):
         raise HTTPException(400, f"Please keep questions under {MAX_QUESTION_CHARS} characters.")
     guard(request, ASK_LIMIT)
     queries: list[dict] = []
+    notes: list[dict] = []
+    question = body.question.strip()
+    prompt = with_notes(question, notes)
 
     @beta_tool
     def run_sql(query: str) -> str:
@@ -382,6 +444,15 @@ def ask(body: AskBody, request: Request):
         """
         return json.dumps(logged_sql(query, queries))
 
+    @beta_tool
+    def search_notes(query: str) -> str:
+        """Search the Fair Shot methodology notes (definitions, model methods, validation, data sources, caveats and published findings). Returns the best-matching passages with labels to cite.
+
+        Args:
+            query: What to look up, in plain words, e.g. 'how the projections were validated'.
+        """
+        return json.dumps(search_notes_result(query, notes))
+
     # Prior turns are text only; the SQL behind them is not replayed.
     history = [{"role": h["role"], "content": str(h["content"])[:2000]} for h in body.history[-6:]
                if h.get("role") in ("user", "assistant") and h.get("content")]
@@ -389,15 +460,15 @@ def ask(body: AskBody, request: Request):
     while history and history[0]["role"] != "user":
         history.pop(0)
     if provider() == "gemini":
-        answer = ask_gemini(history, body.question.strip(), queries)
-        return {"answer": answer or "(no answer)", "queries": queries[-4:]}
-    messages = history + [{"role": "user", "content": body.question.strip()}]
+        answer = ask_gemini(history, prompt, queries, notes)
+        return {"answer": answer or "(no answer)", "queries": queries[-4:], "notes": cited(answer, notes)}
+    messages = history + [{"role": "user", "content": prompt}]
     try:
         runner = client().beta.messages.tool_runner(
             model=MODEL, max_tokens=16000, max_iterations=6,
             system=[{"type": "text", "text": system_prompt(), "cache_control": {"type": "ephemeral"}}],
             output_config={"effort": "medium"},
-            tools=[run_sql], messages=messages, **FALLBACK,
+            tools=[run_sql, search_notes], messages=messages, **FALLBACK,
         )
         final = None
         for message in runner:
@@ -418,9 +489,9 @@ def ask(body: AskBody, request: Request):
         raise HTTPException(502, "No response from the model.")
     if final.stop_reason == "refusal":
         return {"answer": "I can't help with that one. Try a question about player pay, value, schedules or availability.",
-                "queries": queries}
+                "queries": queries, "notes": []}
     text = "".join(b.text for b in final.content if b.type == "text").strip()
-    return {"answer": text or "(no answer)", "queries": queries[-4:]}
+    return {"answer": text or "(no answer)", "queries": queries[-4:], "notes": cited(text, notes)}
 
 
 BRIEF_SYSTEM = """You write one-page negotiation briefs for NBA players, from the player's side, the way a players' \

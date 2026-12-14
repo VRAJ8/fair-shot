@@ -4,11 +4,13 @@ import { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 
 type Query = { sql: string; columns?: string[]; rows?: any[][]; error?: string; truncated?: boolean }
-type Msg = { role: 'user' | 'assistant'; content: string; queries?: Query[]; error?: boolean }
+type Note = { label: string; title: string }
+type Msg = { role: 'user' | 'assistant'; content: string; queries?: Query[]; notes?: Note[]; error?: boolean }
 
 const SUGGESTIONS = [
   'Who were the 5 most underpaid players in 2025-26, and what were they paid?',
   'Which team got the most surplus value from rookie-scale contracts last season?',
+  'How is fair value calculated, and what does it miss?',
   'How has the market price of a win changed since 2011-12?',
   'Which players missed the most games on back-to-backs in 2025-26?',
   'Compare Shai Gilgeous-Alexander and Nikola Jokić: value, pay and projection.',
@@ -74,7 +76,7 @@ export function AskPanel({ compact = false }: { compact?: boolean }) {
       const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question, history }) })
       const d = await r.json().catch(() => ({}))
       if (!r.ok) throw new Error(d.detail || `Agent error ${r.status}`)
-      setMsgs((m) => [...m, { role: 'assistant', content: d.answer, queries: d.queries }])
+      setMsgs((m) => [...m, { role: 'assistant', content: d.answer, queries: d.queries, notes: d.notes }])
     } catch (e: any) {
       setMsgs((m) => [...m, { role: 'assistant', content: e.message || 'Something went wrong.', error: true }])
     } finally {
@@ -89,7 +91,7 @@ export function AskPanel({ compact = false }: { compact?: boolean }) {
         <div style={{ marginBottom: 16 }}>
           <div className="kicker" style={{ marginBottom: 10 }}>Try asking</div>
           <div className="controls">
-            {SUGGESTIONS.slice(0, compact ? 3 : 5).map((s) => <button key={s} className="chip" onClick={() => send(s)} disabled={health !== 'ready'}>{s}</button>)}
+            {SUGGESTIONS.slice(0, compact ? 3 : 6).map((s) => <button key={s} className="chip" onClick={() => send(s)} disabled={health !== 'ready'}>{s}</button>)}
           </div>
         </div>
       )}
@@ -97,6 +99,12 @@ export function AskPanel({ compact = false }: { compact?: boolean }) {
         {msgs.map((m, i) => (
           <div key={i} className={`msg ${m.role === 'user' ? 'user' : 'bot'}`} style={m.error ? { borderColor: 'var(--over)' } : undefined}>
             {m.role === 'user' ? m.content : <Markdown>{m.content}</Markdown>}
+            {m.notes && m.notes.length > 0 && (
+              <div className="controls" style={{ marginTop: 10, gap: 6 }} aria-label="Methodology notes this answer cites">
+                <span className="dim" style={{ fontSize: 13 }}>From the methodology notes:</span>
+                {m.notes.map((n) => <span className="pill" key={n.label} style={{ fontSize: 12.5 }}>[{n.label}] {n.title}</span>)}
+              </div>
+            )}
             {m.queries && m.queries.length > 0 && (
               <details>
                 <summary>How I got this: {m.queries.length} SQL quer{m.queries.length === 1 ? 'y' : 'ies'} against the warehouse</summary>
