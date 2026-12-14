@@ -2,9 +2,12 @@
 // Both talk to agent/server.py through the /api proxy.
 import { useEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 
 type Query = { sql: string; columns?: string[]; rows?: any[][]; error?: string; truncated?: boolean }
 type Note = { label: string; title: string }
+// GitHub-flavored Markdown, so the tables the agent writes render as tables.
+const GFM = [remarkGfm]
 type Msg = { role: 'user' | 'assistant'; content: string; queries?: Query[]; notes?: Note[]; error?: boolean }
 
 const SUGGESTIONS = [
@@ -98,7 +101,7 @@ export function AskPanel({ compact = false }: { compact?: boolean }) {
       <div className="ask-log" ref={log} data-lenis-prevent>
         {msgs.map((m, i) => (
           <div key={i} className={`msg ${m.role === 'user' ? 'user' : 'bot'}`} style={m.error ? { borderColor: 'var(--over)' } : undefined}>
-            {m.role === 'user' ? m.content : <Markdown>{m.content}</Markdown>}
+            {m.role === 'user' ? m.content : <Markdown remarkPlugins={GFM}>{m.content}</Markdown>}
             {m.notes && m.notes.length > 0 && (
               <div className="controls" style={{ marginTop: 10, gap: 6 }} aria-label="Methodology notes this answer cites">
                 <span className="dim" style={{ fontSize: 13 }}>From the methodology notes:</span>
@@ -169,7 +172,7 @@ export function BriefButton({ playerId, name }: { playerId: string; name: string
         </button>
       </div>
       {health !== 'ready' && health !== 'checking' && <div style={{ marginTop: 14 }}><OfflineNote state={health} /></div>}
-      {text && <div className="brief" style={{ marginTop: 18, borderTop: '1px solid var(--line)', paddingTop: 8 }}><Markdown>{text}</Markdown></div>}
+      {text && <div className="brief" style={{ marginTop: 18, borderTop: '1px solid var(--line)', paddingTop: 8 }}><Markdown remarkPlugins={GFM}>{text}</Markdown></div>}
     </div>
   )
 }
